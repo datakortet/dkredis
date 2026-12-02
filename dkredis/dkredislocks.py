@@ -6,7 +6,6 @@ from .utils import (
     unique_id,
     convert_to_bytes,
     later,
-    now,
 )
 from .dkredis import connect, Timeout, remove_if
 
@@ -75,9 +74,9 @@ def rate_limiting_lock(resources, seconds=30, cn=None):
        Useful e.g. to prevent sending email to the same domain more often
        than every 15 seconds.
 
-       XXX: Currently doesn't recover from crashed clients (can be done as
-            an else: clause to the if r.msetnx(), similarly to the mutex
-            function (below).
+       XXX: The keys get their expiry in a second step after ``MSETNX``,
+            so a client that crashes in between leaves keys that never
+            expire.
 
     """
     if not resources:
@@ -98,16 +97,28 @@ def rate_limiting_lock(resources, seconds=30, cn=None):
     return False
 
 
+# Give a key with no expiry one, in one step: between a separate PTTL and
+# PEXPIRE the key can vanish and be taken by a new holder, whose lock the
+# PEXPIRE would then shorten. (``PEXPIRE ... NX`` needs Redis 7.)
+_EXPIRE_IF_PERSISTENT = """
+    if redis.call('PTTL', KEYS[1]) == -1 then
+        return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+    end
+    return 0
+"""
+
+
 @contextmanager
-def mutex(name, seconds: int = 30, timeout: int = 60,
-          unlock: bool = True, waitsecs: int = 3):
+def mutex(name, seconds: float = 30, timeout: float = 60,
+          unlock: bool = True, waitsecs: float = 3, cn=None):
     """Hold the lock ``name`` for at most ``seconds`` seconds.
 
        Tries every ``waitsecs`` seconds and raises ``Timeout`` once
        ``timeout`` seconds have passed without getting it (``timeout=0``
-       means an hour).
+       means an hour). The last wait is cut short so the last try falls
+       at the deadline, not after it.
 
-       The lock is the key ``'dkredis:mutex:' + name``, set with a unique
+       The lock is the key ``'dkredis:mutex:' + name``, set with a random
        token and a Redis expiry of ``seconds`` (``SET NX PX``, the same
        scheme as :func:`fetch_lock`), so a crashed holder's lock expires on
        its own and no client clock is involved. On exit the lock is
@@ -127,22 +138,23 @@ def mutex(name, seconds: int = 30, timeout: int = 60,
         timeout = 60 * 60  # 1 hour
 
     k = f'dkredis:mutex:{name}'
-    token = unique_id()
+    # uuid4: the fast unique_id() has no process id, so two processes on
+    # one host could draw the same token.
+    token = unique_id(fast=False)
     ttl_ms = max(1, int(seconds * 1000))
-    start = now()
-    r = connect()
+    deadline = time.monotonic() + timeout
+    r = cn or connect()
     held = False
 
     try:
         while not r.set(k, token, px=ttl_ms, nx=True):
-            if r.ttl(k) == -1:
-                # A key with no expiry (left by the timestamp-based mutex
-                # of dkredis 1.0.6 and earlier) would block forever: let
-                # it expire.
-                r.pexpire(k, ttl_ms)
-            if start + timeout < now():
+            # A key with no expiry (left by the timestamp-based mutex of
+            # dkredis 1.0.6 and earlier) would block forever: let it expire.
+            r.eval(_EXPIRE_IF_PERSISTENT, 1, k, ttl_ms)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise Timeout()
-            time.sleep(waitsecs)
+            time.sleep(min(waitsecs, remaining))
         held = True
 
         yield

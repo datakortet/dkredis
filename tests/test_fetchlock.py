@@ -8,6 +8,8 @@ from dkredis import unique_id
 import pytest
 from unittest.mock import Mock, call, ANY
 
+from .conftest import unique
+
 
 @pytest.fixture()
 def redis_mock():
@@ -45,11 +47,11 @@ def test_fetch_lock_invalid_apiname(redis_mock):
 def test_fetch_lock_releases_on_exception():
     "An exception in the with-block propagates, and releases the lock."
     cn = dkredis.connect()
-    key = 'dkredis:fetchlock:raises'
-    cn.delete(key)
+    apiname = unique('raises')
+    key = f'dkredis:fetchlock:{apiname}'
 
     with pytest.raises(ValueError):
-        with fetch_lock('raises', 30, cn=cn) as should_fetch:
+        with fetch_lock(apiname, 30, cn=cn) as should_fetch:
             assert should_fetch
             raise ValueError('the fetch failed')
 
@@ -63,8 +65,8 @@ def uniqueid_test(n=100000):
     assert len(s) == n
 
 
-def fetch_lock_test(n=1):
-    with fetch_lock('test', 4) as lock:
+def fetch_lock_test(n=1, apiname='test'):
+    with fetch_lock(apiname, 4) as lock:
         if lock:
             print('have lock test', n)
             time.sleep(1)
@@ -78,10 +80,15 @@ def fetch_lock_test(n=1):
 # NB: 1-based -- a worker that both wins the lock and returns 0 would make
 #     `sum(res) > 0` depend on which thread wins the race.
 def test_gallopping_herd():
+    apiname = unique('herd')
+
+    def worker(n):
+        return fetch_lock_test(n, apiname)
+
     with ThreadPool(4) as pool:
-        res = pool.map(fetch_lock_test, range(1, 6))
+        res = pool.map(worker, range(1, 6))
     assert sum(res) > 0
     time.sleep(2)
     with ThreadPool(4) as pool:
-        res = pool.map(fetch_lock_test, range(1, 6))
+        res = pool.map(worker, range(1, 6))
     assert sum(res) > 0

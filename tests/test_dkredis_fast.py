@@ -6,6 +6,8 @@ import pytest
 
 import dkredis.utils
 
+from .conftest import unique
+
 
 @pytest.fixture
 def cn():
@@ -44,51 +46,56 @@ def test_unique_id_is_unique():
 
 def test_mhkeyget(cn):
     "Test of mhkeyget-function."
-    for key in cn.scan_iter("lock.*"):
-        cn.delete(key)
-    assert cn.hset('lock.a', key='x', value=1)
-    assert cn.hset('lock.b', key='x', value=2)
-    assert cn.hset('lock.c', key='x', value=3)
-    # assert cn.hset('lock.b', {'x': 2})
-    # assert cn.hset('lock.c', {'x': 3})
-    all_locks = {'lock.a': '1', 'lock.c': '3', 'lock.b': '2'}
-    assert dkredis.mhkeyget('lock.*', 'x') == all_locks
-    assert cn.delete('lock.a', 'lock.b', 'lock.c')
+    p = unique('lock')
+    assert cn.hset(f'{p}.a', key='x', value=1)
+    assert cn.hset(f'{p}.b', key='x', value=2)
+    assert cn.hset(f'{p}.c', key='x', value=3)
+    all_locks = {f'{p}.a': '1', f'{p}.c': '3', f'{p}.b': '2'}
+    assert dkredis.mhkeyget(f'{p}.*', 'x') == all_locks
+    assert cn.delete(f'{p}.a', f'{p}.b', f'{p}.c')
 
 
 def test_update(cn):
-    cn.set('testupdate', 42)
-    assert dkredis.update('testupdate', lambda x: int(x)+42, cn=cn) == 84
-    assert cn.get('testupdate') == b'84'
-    cn.delete('testupdate')
+    k = unique('testupdate')
+    cn.set(k, 42)
+    assert dkredis.update(k, lambda x: int(x)+42, cn=cn) == 84
+    assert cn.get(k) == b'84'
+    cn.delete(k)
 
 
 def test_setmax(cn):
-    cn.set('testsetmax', 'hello')
-    assert dkredis.setmax('testsetmax', 'world', cn=cn) == 'world'
+    k = unique('testsetmax')
+    cn.set(k, 'hello')
+    assert dkredis.setmax(k, 'world', cn=cn) == 'world'
+    cn.delete(k)
     # cn.set('testsetmax', 1)
     # assert dkredis.setmax('testsetmax', 2, cn=cn) == 2
 
 
 def test_setmin(cn):
-    cn.set('testsetmax', 'hello')
-    assert dkredis.setmin('testsetmax', 'world', cn=cn) == 'hello'
+    k = unique('testsetmin')
+    cn.set(k, 'hello')
+    assert dkredis.setmin(k, 'world', cn=cn) == 'hello'
+    cn.delete(k)
     # cn.set('testsetmax', 1)
     # assert dkredis.setmin('testsetmax', 2, cn=cn) == 1
 
 
 def test_pyval():
-    dkredis.set_pyval('pyval', 40, secs=5)
-    assert dkredis.get_pyval('pyval') + 2 == 42
+    k = unique('pyval')
+    dkredis.set_pyval(k, 40, secs=5)
+    assert dkredis.get_pyval(k) + 2 == 42
 
 
 def test_pop_pyval(cn):
-    dkredis.set_pyval('testpoppyval', 42)
-    v = dkredis.pop_pyval('testpoppyval', cn=cn)
+    k = unique('testpoppyval')
+    dkredis.set_pyval(k, 42)
+    v = dkredis.pop_pyval(k, cn=cn)
     assert v == 42
-    assert cn.keys('testpoppyval') == []
+    assert cn.keys(k) == []
 
 
 def test_dict(cn):
-    dkredis.set_dict('testdict', dict(hello='world'), secs=5, cn=cn)
-    assert dkredis.get_dict('testdict', cn=cn) == {'hello': 'world'}
+    k = unique('testdict')
+    dkredis.set_dict(k, dict(hello='world'), secs=5, cn=cn)
+    assert dkredis.get_dict(k, cn=cn) == {'hello': 'world'}
