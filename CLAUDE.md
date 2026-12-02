@@ -35,7 +35,7 @@ Tests require a running Redis instance on `localhost:6379`. Start it with `/srv/
 - **`dkredis/dkredislocks.py`** — Distributed locking primitives:
   - `fetch_lock(apiname, timeout)` — context manager that prevents thundering-herd on cache misses. Only one process fetches; others receive `False` and should wait on stale cache.
   - `rate_limiting_lock(resources, seconds)` — sets multiple keys atomically with `msetnx` to enforce a per-resource rate limit.
-  - `mutex(name, seconds, timeout)` — a polling mutex using `setnx`.
+  - `mutex(name, seconds, timeout)` — a polling mutex using `SET NX PX` with a random token (expires after `seconds`, released atomically by its holder only via `remove_if`).
 
 - **`dkredis/utils.py`** — Small helpers: `unique_id()` (machine+thread+nanosecond ID for lock tokens), `now()`/`later(n)` (Unix timestamps), `convert_to_bytes()`, `is_valid_identifier()`.
 

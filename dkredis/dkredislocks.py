@@ -6,7 +6,6 @@ from .utils import (
     unique_id,
     convert_to_bytes,
     later,
-    now,
 )
 from .dkredis import connect, Timeout, remove_if
 
@@ -75,9 +74,9 @@ def rate_limiting_lock(resources, seconds=30, cn=None):
        Useful e.g. to prevent sending email to the same domain more often
        than every 15 seconds.
 
-       XXX: Currently doesn't recover from crashed clients (can be done as
-            an else: clause to the if r.msetnx(), similarly to the mutex
-            function (below).
+       XXX: The keys get their expiry in a second step after ``MSETNX``,
+            so a client that crashes in between leaves keys that never
+            expire.
 
     """
     if not resources:
@@ -98,64 +97,68 @@ def rate_limiting_lock(resources, seconds=30, cn=None):
     return False
 
 
-# XXX: [bp-2023-12-17] No idea what this is supposed to be used for, but it is
-#      definitely not a mutex implementation...
-@contextmanager
-def mutex(name, seconds: int = 30, timeout: int = 60,
-          unlock: bool = True, waitsecs: int = 3):
-    """Lock the ``name`` for ``seconds``, waiting ``waitsecs`` seconds
-       between each attempt at locking the name.  Locking means creating
-       a key 'dkredis:mutex:' + key.
+# Give a key with no expiry one, in one step: between a separate PTTL and
+# PEXPIRE the key can vanish and be taken by a new holder, whose lock the
+# PEXPIRE would then shorten. (``PEXPIRE ... NX`` needs Redis 7.)
+_EXPIRE_IF_PERSISTENT = """
+    if redis.call('PTTL', KEYS[1]) == -1 then
+        return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+    end
+    return 0
+"""
 
-       It will raise a Timeout exception if more than ``timeout`` seconds
-       has elapsed.
+
+@contextmanager
+def mutex(name, seconds: float = 30, timeout: float = 60,
+          unlock: bool = True, waitsecs: float = 3, cn=None):
+    """Hold the lock ``name`` for at most ``seconds`` seconds.
+
+       Tries every ``waitsecs`` seconds and raises ``Timeout`` once
+       ``timeout`` seconds have passed without getting it (``timeout=0``
+       means an hour). The last wait is cut short so the last try falls
+       at the deadline, not after it.
+
+       The lock is the key ``'dkredis:mutex:' + name``, set with a random
+       token and a Redis expiry of ``seconds`` (``SET NX PX``, the same
+       scheme as :func:`fetch_lock`), so a crashed holder's lock expires on
+       its own and no client clock is involved. On exit the lock is
+       released, atomically and only if it still holds our token: a lock
+       that expired inside the block may belong to someone else by then.
+       ``unlock=False`` leaves it to expire.
 
        Usage::
 
-           from dkredis import dkredis
+           from dkredis.dkredislocks import mutex
 
-           with dkredis.lock('mymutex'):
+           with mutex('mymutex'):
                # mutual exclusion zone ;-)
 
     """
-    # the various time.time() calls can happen at different times.
     if timeout == 0:
         timeout = 60 * 60  # 1 hour
 
-    prefix = 'dkredis:mutex:'
-
-    start = now()
-    r = connect()
-    k = f'{prefix}{name}'
-    expire = start
+    k = f'dkredis:mutex:{name}'
+    # uuid4: the fast unique_id() has no process id, so two processes on
+    # one host could draw the same token.
+    token = unique_id(fast=False)
+    ttl_ms = max(1, int(seconds * 1000))
+    deadline = time.monotonic() + timeout
+    r = cn or connect()
+    held = False
 
     try:
-        while True:
-            if start + timeout < now():
+        while not r.set(k, token, px=ttl_ms, nx=True):
+            # A key with no expiry (left by the timestamp-based mutex of
+            # dkredis 1.0.6 and earlier) would block forever: let it expire.
+            r.eval(_EXPIRE_IF_PERSISTENT, 1, k, ttl_ms)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise Timeout()
+            time.sleep(min(waitsecs, remaining))
+        held = True
 
-            expire = later(seconds)
-            if r.setnx(k, expire):
-                # we have the lock, yield to the context, then exit.
-                yield
-                break
-
-            # we didn't get the lock, but it exists...
-            if float(r.get(k)) > now():
-                # the lock is still valid (someone else has the lock).
-                time.sleep(waitsecs)
-
-            else:
-                # lock has expired, try to grab it...
-                expire = later(timeout)
-                ts = float(r.getset(k, expire))
-                if ts < now():
-                    # we won, yield to the context, then exit.
-                    yield
-                    break
-                # else start again, from the top.
+        yield
 
     finally:
-        if unlock and expire < now():
-            # we should unlock, and our lock hasn't expired.
-            r.delete(k)
+        if unlock and held:
+            remove_if(k, token, cn=r)
