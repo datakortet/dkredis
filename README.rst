@@ -15,9 +15,13 @@ dkredis - Python interface to Redis
     :target: https://dkredis.readthedocs.io/en/latest/?badge=latest
     :alt: Documentation Status
 
-
 .. image:: https://codecov.io/gh/datakortet/dkredis/branch/master/graph/badge.svg
    :target: https://codecov.io/gh/datakortet/dkredis
+
+.. image:: https://pepy.tech/badge/dkredis
+   :target: https://pepy.tech/project/dkredis
+   :alt: Downloads
+
 
 A thin convenience wrapper around `redis-py <https://github.com/redis/redis-py>`_
 for storing Python values (via pickle), working with Redis hashes, performing
