@@ -127,7 +127,10 @@ def mutex(name, seconds: int = 30, timeout: int = 60,
     start = now()
     r = connect()
     k = f'{prefix}{name}'
-    expire = start
+    # The value we hold the lock with (the time it expires), once we have
+    # it.  None until then: a caller that times out holds nothing, and must
+    # not release somebody else's lock on the way out.
+    held = None
 
     try:
         while True:
@@ -136,26 +139,33 @@ def mutex(name, seconds: int = 30, timeout: int = 60,
 
             expire = later(seconds)
             if r.setnx(k, expire):
-                # we have the lock, yield to the context, then exit.
-                yield
+                held = expire
                 break
 
             # we didn't get the lock, but it exists...
-            if float(r.get(k)) > now():
+            current = r.get(k)
+            if current is None:
+                # released between setnx and get: try again at once.
+                continue
+
+            if float(current) > now():
                 # the lock is still valid (someone else has the lock).
                 time.sleep(waitsecs)
 
             else:
-                # lock has expired, try to grab it...
-                expire = later(timeout)
-                ts = float(r.getset(k, expire))
-                if ts < now():
-                    # we won, yield to the context, then exit.
-                    yield
+                # lock has expired, try to grab it, for ``seconds`` like a
+                # fresh lock...
+                previous = r.getset(k, expire)
+                if previous is None or float(previous) < now():
+                    # we won.
+                    held = expire
                     break
-                # else start again, from the top.
+                # else someone else won: start again, from the top.
+
+        yield
 
     finally:
-        if unlock and expire < now():
-            # we should unlock, and our lock hasn't expired.
-            r.delete(k)
+        if unlock and held is not None and held > now():
+            # We hold the lock and it hasn't expired: release it, but only
+            # if it is still ours (compare and delete, atomically).
+            remove_if(k, held, cn=r)
