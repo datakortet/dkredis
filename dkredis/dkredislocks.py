@@ -98,74 +98,55 @@ def rate_limiting_lock(resources, seconds=30, cn=None):
     return False
 
 
-# XXX: [bp-2023-12-17] No idea what this is supposed to be used for, but it is
-#      definitely not a mutex implementation...
 @contextmanager
 def mutex(name, seconds: int = 30, timeout: int = 60,
           unlock: bool = True, waitsecs: int = 3):
-    """Lock the ``name`` for ``seconds``, waiting ``waitsecs`` seconds
-       between each attempt at locking the name.  Locking means creating
-       a key 'dkredis:mutex:' + key.
+    """Hold the lock ``name`` for at most ``seconds`` seconds.
 
-       It will raise a Timeout exception if more than ``timeout`` seconds
-       has elapsed.
+       Tries every ``waitsecs`` seconds and raises ``Timeout`` once
+       ``timeout`` seconds have passed without getting it (``timeout=0``
+       means an hour).
+
+       The lock is the key ``'dkredis:mutex:' + name``, set with a unique
+       token and a Redis expiry of ``seconds`` (``SET NX PX``, the same
+       scheme as :func:`fetch_lock`), so a crashed holder's lock expires on
+       its own and no client clock is involved. On exit the lock is
+       released, atomically and only if it still holds our token: a lock
+       that expired inside the block may belong to someone else by then.
+       ``unlock=False`` leaves it to expire.
 
        Usage::
 
-           from dkredis import dkredis
+           from dkredis.dkredislocks import mutex
 
-           with dkredis.lock('mymutex'):
+           with mutex('mymutex'):
                # mutual exclusion zone ;-)
 
     """
-    # the various time.time() calls can happen at different times.
     if timeout == 0:
         timeout = 60 * 60  # 1 hour
 
-    prefix = 'dkredis:mutex:'
-
+    k = f'dkredis:mutex:{name}'
+    token = unique_id()
+    ttl_ms = max(1, int(seconds * 1000))
     start = now()
     r = connect()
-    k = f'{prefix}{name}'
-    # The value we hold the lock with (the time it expires), once we have
-    # it.  None until then: a caller that times out holds nothing, and must
-    # not release somebody else's lock on the way out.
-    held = None
+    held = False
 
     try:
-        while True:
+        while not r.set(k, token, px=ttl_ms, nx=True):
+            if r.ttl(k) == -1:
+                # A key with no expiry (left by the timestamp-based mutex
+                # of dkredis 1.0.6 and earlier) would block forever: let
+                # it expire.
+                r.pexpire(k, ttl_ms)
             if start + timeout < now():
                 raise Timeout()
-
-            expire = later(seconds)
-            if r.setnx(k, expire):
-                held = expire
-                break
-
-            # we didn't get the lock, but it exists...
-            current = r.get(k)
-            if current is None:
-                # released between setnx and get: try again at once.
-                continue
-
-            if float(current) > now():
-                # the lock is still valid (someone else has the lock).
-                time.sleep(waitsecs)
-
-            else:
-                # lock has expired, try to grab it, for ``seconds`` like a
-                # fresh lock...
-                previous = r.getset(k, expire)
-                if previous is None or float(previous) < now():
-                    # we won.
-                    held = expire
-                    break
-                # else someone else won: start again, from the top.
+            time.sleep(waitsecs)
+        held = True
 
         yield
 
     finally:
-        if unlock and held is not None and held > now():
-            # We hold the lock and it hasn't expired: release it, but only
-            # if it is still ours (compare and delete, atomically).
-            remove_if(k, held, cn=r)
+        if unlock and held:
+            remove_if(k, token, cn=r)
