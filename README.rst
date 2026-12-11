@@ -127,7 +127,8 @@ enforce a per-resource cooldown period:
     if rate_limiting_lock(['smtp.example.com'], seconds=15):
         send_email()
 
-**mutex** -- a polling mutex using ``SETNX`` with expiry-based recovery:
+**mutex** -- a polling mutex: ``SET NX PX`` with a random token, so a crashed
+holder's lock expires on its own, and released only by its holder:
 
 .. code-block:: python
 
