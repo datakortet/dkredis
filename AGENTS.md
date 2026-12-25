@@ -16,9 +16,10 @@ development guidelines.
 ## Commands
 
 ```bash
-dk testpackage                                   # package venv (dkredis311 etc.)
-/srv/venv/dkredis311/Scripts/pytest.exe tests/
-/srv/venv/dkredis311/Scripts/pytest.exe tests/ --ignore=tests/test_dkredis_slow.py
+# 314: the Python of current_venv in /srv/server.ini
+dk testpackage                                   # package venv (dkredis314 etc.)
+/srv/venv/dkredis314/Scripts/pytest.exe tests/
+/srv/venv/dkredis314/Scripts/pytest.exe tests/ --ignore=tests/test_dkredis_slow.py
 dk pylint
 ```
 
